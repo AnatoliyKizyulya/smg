@@ -598,6 +598,18 @@ impl TokenTree {
         true
     }
 
+    /// Check whether the live node named by `path_hash` holds `tenant`, without
+    /// rebuilding the path, snapshotting other tenants or updating recency.
+    pub fn has_tenant_by_hash(&self, path_hash: u64, tenant: &str) -> bool {
+        self.read_by_hash(path_hash, |node| {
+            if !node.tenant_last_access_time.contains_key(tenant) {
+                return None;
+            }
+            walk_to_root(&self.root, node, |_| {})
+        })
+        .is_some()
+    }
+
     /// Look up the live root-to-node tokens and sorted `(tenant, epoch)` pairs
     /// for `path_hash` without walking the tree from the root. Returns `None`
     /// if no live node currently owns `path_hash`, its ancestor chain was
@@ -607,30 +619,37 @@ impl TokenTree {
         reason = "matches EntriesIter::Item tuple shape directly without adding a public alias"
     )]
     pub fn entry_by_hash(&self, path_hash: u64) -> Option<(Vec<TokenId>, Vec<(TenantId, u64)>)> {
+        self.read_by_hash(path_hash, |node| {
+            let tenants = snapshot_tenants(node);
+            if tenants.is_empty() {
+                return None;
+            }
+            Some((self.path_of(node)?, tenants))
+        })
+    }
+
+    /// Check ownership around the read. Read tenants before verifying the
+    /// parent chain so a late attach to a detached leaf cannot count as live.
+    fn read_by_hash<T>(
+        &self,
+        path_hash: u64,
+        read: impl FnOnce(&NodeRef) -> Option<T>,
+    ) -> Option<T> {
         if path_hash == 0 {
             return None;
         }
         let epoch = self.clear_epoch.load(Ordering::Acquire);
-        let node = self
-            .hashed
-            .get(&path_hash)
-            .and_then(|entry| entry.value().upgrade())?;
+        let node = self.hashed.get(&path_hash)?.value().upgrade()?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash {
             return None;
         }
-        // Snapshot tenants before the final reachability check so a tenant
-        // attached to a detached leaf after path validation can never be returned.
-        let tenants = snapshot_tenants(&node);
-        if tenants.is_empty() {
-            return None;
-        }
-        let path = self.path_of(&node)?;
+        let value = read(&node)?;
         if node.path_hash.load(Ordering::Relaxed) != path_hash
             || self.clear_epoch.load(Ordering::Acquire) != epoch
         {
             return None;
         }
-        Some((path, tenants))
+        Some(value)
     }
 
     /// How many paths a hash names (the size of the mesh lookup).
@@ -2146,9 +2165,8 @@ impl TokenTree {
     }
 }
 
-/// Reconstruct and verify the root-to-`node` token sequence by walking parent
-/// pointers upward and confirming `parent.children` still points to each node
-/// via `Arc::ptr_eq`.
+/// Visit each edge from `node` up to `root` while its parent slot still
+/// points to it. A membership check needs only the walk, not the tokens.
 ///
 /// Every token split holds `parent.children.entry(page_key)` across
 /// `split_child` (updating `child.parent`/`page_key` inside `tokens.write()`
@@ -2157,8 +2175,7 @@ impl TokenTree {
 /// probe confirms detachment/replacement and returns `None` immediately, while
 /// retries only re-check the affected hop on real splits (bounded by the finite
 /// page count of the path).
-fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
-    let mut edges: Vec<Vec<TokenId>> = Vec::new();
+fn walk_to_root(root: &NodeRef, node: &NodeRef, mut visit: impl FnMut(&Node)) -> Option<()> {
     let mut current = Arc::clone(node);
     while !Arc::ptr_eq(&current, root) {
         let (page_key, parent) = {
@@ -2170,12 +2187,12 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
         // Lock order matches `split_child`: `parent.children` read guard then
         // `current.tokens.read()`. Copying tokens only after confirming the
         // parent slot avoids allocating on detached or retried hops.
-        let edge = parent
+        let visited = parent
             .children
             .get(&page_key)
             .filter(|child| Arc::ptr_eq(child.value(), &current))
-            .map(|_| current.tokens.read().clone());
-        let Some(edge) = edge else {
+            .map(|_| visit(&current));
+        if visited.is_none() {
             let same_link = {
                 let _tokens = current.tokens.read();
                 current
@@ -2192,10 +2209,15 @@ fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
             // because splits only shorten `current` and insert a parent above it.
             std::thread::yield_now();
             continue;
-        };
-        edges.push(edge);
+        }
         current = parent;
     }
+    Some(())
+}
+
+fn path_from_root(root: &NodeRef, node: &NodeRef) -> Option<Vec<TokenId>> {
+    let mut edges = Vec::new();
+    walk_to_root(root, node, |edge| edges.push(edge.tokens.read().clone()))?;
     let mut path = Vec::with_capacity(edges.iter().map(Vec::len).sum());
     for edge in edges.iter().rev() {
         path.extend_from_slice(edge);

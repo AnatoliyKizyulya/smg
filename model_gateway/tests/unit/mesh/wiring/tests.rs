@@ -287,6 +287,7 @@ async fn bridge_returns_fallbacks_when_no_cache_aware_policy() {
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
     let handle = PolicyRegistryTreeHandle::new(policy_registry);
 
+    assert!(!handle.accepts_repair("no-such-model"));
     assert!(
         !handle.apply_known_remote_insert("no-such-model", TreeKind::String, 42, "http://w"),
         "apply_known_remote_insert must return false when no cache-aware policy is reachable",
@@ -357,6 +358,35 @@ async fn bridge_dispatches_through_default_policy() {
         ),
         "bridge must reach default_policy for models without a per-model entry",
     );
+
+    assert!(handle.accepts_repair(UNKNOWN_MODEL_ID));
+    let prefill = Arc::new(CacheAwarePolicy::with_config(
+        crate::policies::CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        },
+    ));
+    handle.registry.set_prefill_policy(prefill.clone());
+    assert_eq!(handle.apply_repair_page(&seed), 2);
+    assert!(handle.replay_remote_insert(
+        UNKNOWN_MODEL_ID,
+        TreeKind::String,
+        path_hash,
+        "http://w2:8000"
+    ));
+    let Some(RepairEntry::String { path, tenants }) =
+        handle.repair_entry_by_hash(UNKNOWN_MODEL_ID, TreeKind::String, path_hash)
+    else {
+        panic!("the bridge must serve the named path through the default policy");
+    };
+    assert_eq!(path, text);
+    assert!(tenants.iter().any(|(t, _)| t.as_ref() == "http://w2:8000"));
+    let Some(RepairEntry::String { tenants, .. }) =
+        prefill.repair_entry_by_hash(UNKNOWN_MODEL_ID, TreeKind::String, path_hash)
+    else {
+        panic!("the prefill role must also receive the repair");
+    };
+    assert!(tenants.iter().any(|(t, _)| t.as_ref() == "http://w2:8000"));
 
     // apply_repair_page over the same model should reach the
     // default policy too — empty page trivially returns 0
